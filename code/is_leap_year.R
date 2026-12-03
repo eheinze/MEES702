@@ -10,3 +10,4 @@ is_leap_year <- function(year) {
   is_leap <- (year %% 4 == 0) & ((year %% 100 != 0) | (year %% 400 == 0))
   return(is_leap)
 }
+is_leap_year("one")
