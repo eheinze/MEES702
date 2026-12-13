@@ -1,0 +1,194 @@
+---
+title: "MEES 702 Homework Report: Code Optimization and Speedup"
+author: "Eric Heinze"
+date: today
+format:
+  html:
+    toc: true
+    toc-depth: 2
+    theme: cosmo
+    code-fold: show
+execute:
+  warning: false
+  message: false
+---
+
+## Optimizing the partial_qrf function
+
+partial_qrf is from the rarefun package, and generates predictions showing how one or more predictor variable affects the predicted response at different quantiles. The default quantiles in the function provide the 5th, 50th (median), and 95th quantiles, which can then be plotted onto a partial dependence plot.
+
+### Initial setup
+
+```{r}
+library(rarefun)
+partial_qrf <- rarefun::partial_qrf
+```
+
+This code will obtain the source code for the partial_qrf function and stores it in a variable.
+
+### Create test heavy dataset for use with partial_qrf
+
+```{r}
+set.seed(123)
+qrf_test_data <- within(data.frame(x = runif(1000, -3, 3), z = rnorm(1000)),
+                        y <- sin(x) + 0.5 * z + rnorm(1000, sd = 0.5))
+```
+
+This test data is ready to be used in the partial_qrf function. It is very large, so it is easy to see differences in run time and memory usage during testing.
+
+### Initial profiling and flame graph
+
+```{r}
+library(profvis)
+library(ranger)
+prof_summary <- profvis({ partial_qrf(ranger::ranger(y ~ ., data = qrf_test_data, quantreg = TRUE), pred.var = "x") })
+prof_data <- prof_summary$x$message$prof
+head(prof_data)
+```
+
+The flame graph shows the memory and run time for different parts of the function. The functions pardep, par_loop, lapply, and apply are some of the bottlenecks that can potentially be modified for a more efficient overall function.
+
+### V1 (Original implementation)
+```{r}
+partial_qrf <- function (object, pred.var, Q = c(0.05, 0.5, 0.95), ...) 
+{
+    Q <- sort(unique(Q))
+    predfun <- function(object, newdata) {
+        qpred <- predict(object, newdata, type = "quantiles", 
+            quantiles = Q)$predictions
+        tmp <- c(apply(qpred, 2, mean))
+        qq <- paste0("q", Q)
+        qq <- gsub("\\.", "_", qq)
+        names(tmp) <- qq
+        return(tmp)
+    }
+    pdpout <- pdp::partial(object, pred.var = pred.var, pred.fun = predfun, 
+        ...)
+    if ("call" %in% ls(object)) {
+        response <- as.character(object$call)
+        response <- base::strsplit(response[2], "\\ ")[[1]][1]
+        colnames(pdpout)[length(pred.var) + 1] <- response
+    }
+    if (length(Q) > 1) {
+        colnames(pdpout)[ncol(pdpout)] <- "Quantile"
+    }
+    return(pdpout)
+}
+```
+
+
+### V2
+
+```{r}
+partial_qrf_v2 <- function (object, pred.var, Q = c(0.05, 0.5, 0.95), ...) 
+{
+    Q <- sort(unique(as.numeric(Q)))
+    qq <- paste0("q", gsub("\\.", "_", as.character(Q)))
+    predfun <- function(object, newdata) {
+        qpred <- predict(object, newdata, type = "quantiles", 
+            quantiles = Q)$predictions
+        tmp <- apply(qpred, 2, mean)
+        names(tmp) <- qq
+        tmp
+    }
+    pdpout <- pdp::partial(object, pred.var = pred.var, pred.fun = predfun, 
+        ...)
+    if ("call" %in% names(object)) {
+        response <- as.character(object$call)
+        response <- base::strsplit(response[2], "\\ ")[[1]][1]
+        colnames(pdpout)[length(pred.var) + 1] <- response
+    }
+    if (length(Q) > 1) {
+        colnames(pdpout)[ncol(pdpout)] <- "Quantile"
+    }
+    pdpout
+}
+```
+
+
+### V3 (Final implementation)
+
+```{r}
+partial_qrf_final <- function(object, pred.var,
+                        Q = c(0.05, 0.5, 0.95), ...) {
+    Q <- sort(unique(as.numeric(Q)))
+    qq_names <- paste0("q", gsub("\\.", "_", format(Q, trim = TRUE,
+                                                    scientific = FALSE)))
+
+    predfun <- function(object, newdata) {
+        qpred <- predict(object, newdata, type = "quantiles",
+                         quantiles = Q)$predictions
+        stats::setNames(drop(colMeans(qpred, na.rm = TRUE)), qq_names)
+    }
+
+    pdpout <- pdp::partial(object, pred.var = pred.var,
+                           pred.fun = predfun, ...)
+
+    if (!is.null(object$call)) {
+        response <- tryCatch(
+            all.vars(object$call[[2]])[1L],
+            error = function(e) NULL
+        )
+        if (!is.null(response)) {
+            colnames(pdpout)[length(pred.var) + 1L] <- response
+        }
+    }
+    if (length(Q) > 1L) {
+        colnames(pdpout)[ncol(pdpout)] <- "Quantile"
+    }
+
+    pdpout
+}
+```
+
+### Equivalence testing
+
+```{r}
+model <- ranger::ranger(y ~ ., data = qrf_test_data, quantreg = TRUE)
+original <- partial_qrf(model, pred.var = "x")
+optimized <- partial_qrf_final(model, pred.var = "x")
+all.equal(original, optimized)
+```
+
+For this the optimized function to be useful, it needs to produce the same output as the original. Here, the all.equal() function will determine whether the outputs are the same.
+
+### Edge-case testing
+
+```{r}
+safe_partial_qrf <- function(object, pred.var, Q = c(0.05, 0.5, 0.95), ...) {
+  tryCatch({
+    if (!inherits(object, "ranger") || !is.character(pred.var) ||
+        length(pred.var) == 0L || !is.numeric(Q) || length(Q) == 0L) {
+      stop("invalid argument types: expected a ranger model, character pred.var, and numeric Q")
+    }
+    if (anyNA(pred.var) || anyNA(Q)) {
+      stop("pred.var and Q must not contain NA values")
+    }
+    if (length(object$num.samples) == 1L && !is.na(object$num.samples) &&
+        object$num.samples < 2L) {
+      stop("training dataset is too short (at least 2 rows are required)")
+    }
+
+    partial_qrf(object, pred.var, Q, ...)
+  }, error = function(e) {
+    message("Error in partial_qrf: ", e$message)
+    return(NULL)
+  })
+}
+```
+
+This code is a separate function that contains error messages for handling problematic datasets. It will test for invalid arguments, NA values, and short data sets.
+
+### Benchmarking
+
+```{r}
+bench::mark(
+  v1 = partial_qrf(model, pred.var = "x"),
+  #v2 = partial_qrf_v2(model, pred.var = "x"),
+  v3 = partial_qrf_final(model, pred.var = "x"),
+  check = FALSE,
+  iterations = 3
+)
+```
+
+Using benchmark, the memory usage and run time for each version can be compared. The final implementation should be the fastest and most efficient after 5 iterations of the heavy sample data.
